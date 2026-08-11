@@ -3,6 +3,9 @@ import { getBalance } from './utils/index.js'
 
 const Token = artifacts.require("./Token")
 
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+const MAX_UINT = '115792089237316195423570985008687907853269984665640564039457584007913129639935'
+
 const assertHolderList = async (token, ...addresses) => {
   const n = await token.getNumTokenHolders()
   const p = []
@@ -259,6 +262,118 @@ contract('Token', accounts => {
         await token.getWithdrawableDividend(accounts[0]).should.eventually.eq(250 + 40)
         await token.getWithdrawableDividend(accounts[1]).should.eventually.eq(0)
         await token.getWithdrawableDividend(accounts[2]).should.eventually.eq(250 + 40)
+      })
+    })
+  })
+
+  describe('additional scenarios', () => {
+    it('cannot be burnt without a balance', async () => {
+      await token.burn(accounts[9]).should.be.rejected
+    })
+
+    it('starts with no token holders', async () => {
+      await token.getNumTokenHolders().should.eventually.eq('0')
+    })
+
+    it('returns the zero address for an out-of-bounds holder index', async () => {
+      await token.mint({ value: 50 })
+
+      await token.getTokenHolder(1).should.eventually.eq(accounts[0])
+      // index is 1-based, so 0 is always out of bounds
+      await token.getTokenHolder(0).should.eventually.eq(ZERO_ADDRESS)
+      await token.getTokenHolder(2).should.eventually.eq(ZERO_ADDRESS)
+    })
+
+    it('re-adds a holder after they have been removed', async () => {
+      await token.mint({ value: 50 })
+      await assertHolderList(token, accounts[0])
+
+      await token.burn(accounts[9])
+      await assertHolderList(token)
+      await token.getNumTokenHolders().should.eventually.eq('0')
+
+      await token.mint({ value: 30 })
+      await assertHolderList(token, accounts[0])
+      await token.getNumTokenHolders().should.eventually.eq('1')
+    })
+
+    describe('once minted', () => {
+      beforeEach(async () => {
+        await token.mint({ value: 50 })
+        await token.mint({ from: accounts[1], value: 50 })
+      })
+
+      it('rejects approvals to the zero address', async () => {
+        await token.approve(ZERO_ADDRESS, 10).should.be.rejected
+      })
+
+      it('rejects transfers to the zero address', async () => {
+        await token.transfer(ZERO_ADDRESS, 1).should.be.rejected
+      })
+
+      it('rejects transfers exceeding the balance', async () => {
+        await token.transfer(accounts[2], 51).should.be.rejected
+      })
+
+      it('rejects transferFrom to the zero address', async () => {
+        await token.approve(accounts[1], 10)
+        await token.transferFrom(accounts[0], ZERO_ADDRESS, 5, { from: accounts[1] }).should.be.rejected
+      })
+
+      it('rejects transferFrom exceeding the allowance', async () => {
+        await token.approve(accounts[1], 5)
+        await token.transferFrom(accounts[0], accounts[2], 6, { from: accounts[1] }).should.be.rejected
+      })
+
+      it('does not decrement an infinite allowance', async () => {
+        await token.approve(accounts[1], MAX_UINT)
+
+        await token.transferFrom(accounts[0], accounts[2], 10, { from: accounts[1] })
+
+        await token.balanceOf(accounts[2]).should.eventually.eq('10')
+        await token.allowance(accounts[0], accounts[1]).should.eventually.eq(MAX_UINT)
+      })
+
+      it('removes a holder when their balance is transferred away entirely', async () => {
+        await assertHolderList(token, accounts[0], accounts[1])
+
+        await token.transfer(accounts[1], 50)
+
+        await token.balanceOf(accounts[0]).should.eventually.eq('0')
+        await token.balanceOf(accounts[1]).should.eventually.eq('100')
+        await assertHolderList(token, accounts[1])
+      })
+
+      it('handles a self-transfer without corrupting the holder set', async () => {
+        await token.transfer(accounts[0], 20)
+
+        await token.balanceOf(accounts[0]).should.eventually.eq('50')
+        await assertHolderList(token, accounts[0], accounts[1])
+      })
+
+      it('assigns rounding dust to the last holder', async () => {
+        // 101 wei across two equal 50/50 holders => 50 each, and the last
+        // holder (accounts[1], minted second) absorbs the leftover 1 wei
+        await token.recordDividend({ from: accounts[5], value: 101 })
+
+        await token.getWithdrawableDividend(accounts[0]).should.eventually.eq(50)
+        await token.getWithdrawableDividend(accounts[1]).should.eventually.eq(51)
+
+        // the full 101 wei dividend is now distributed, none left unassigned
+        await getBalance(token.address).should.eventually.eq('201')
+      })
+
+      it('reverts when withdrawing with nothing accrued', async () => {
+        await token.withdrawDividend(accounts[9], { from: accounts[3] }).should.be.rejected
+      })
+
+      it('reverts on a second withdrawal', async () => {
+        await token.recordDividend({ from: accounts[5], value: 1000 })
+
+        await token.withdrawDividend(accounts[9])
+        await token.getWithdrawableDividend(accounts[0]).should.eventually.eq(0)
+
+        await token.withdrawDividend(accounts[9]).should.be.rejected
       })
     })
   })
